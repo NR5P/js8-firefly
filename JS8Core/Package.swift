@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.iOS(.v17), .macOS(.v13)],
     products: [
         .library(name: "JS8Core", targets: ["JS8Core"]),
+        .library(name: "JS8TCI", targets: ["JS8TCI"]),
     ],
     targets: [
         .target(
@@ -19,5 +20,8 @@ let package = Package(
             ]
         ),
         .testTarget(name: "JS8CoreTests", dependencies: ["JS8Core"]),
+        // TCI reads network data, so it is built with bounds checks: no unsafe flags.
+        .target(name: "JS8TCI"),
+        .testTarget(name: "JS8TCITests", dependencies: ["JS8TCI"]),
     ]
 )

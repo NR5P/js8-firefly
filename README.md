@@ -29,6 +29,10 @@ Ultra.
   - **iPhone/iPad**: iOS does not allow apps to open USB serial ports, so CAT
     runs over a Bluetooth LE serial adapter (Nordic UART / HM-10 style) or the
     network (Hamlib `rigctld`, flrig, or a raw serial-over-TCP bridge).
+  - **TCI** (network radios and bridges such as
+    [Link705](https://github.com/AC8L/Link705)): frequency, keying and both
+    directions of audio over one Wi-Fi connection, found by Bonjour or by a
+    typed address. On iPhone and iPad, only while the app is on screen.
 - Background receive, notifications for directed messages, clock-offset sync
   from received signals.
 - **Grid square from GPS**: set it with one tap, or turn on automatic updates
@@ -38,10 +42,11 @@ Ultra.
 
 | Path | What it is |
 |---|---|
-| `JS8Core/` | Swift package: modem (FFT, encoder, decoder, modulator), protocol (Varicode, JSC, DecodedText) and the station engine. Platform independent and unit tested. |
+| `JS8Core/` | Swift package: modem (FFT, encoder, decoder, modulator), protocol (Varicode, JSC, DecodedText), the station engine and the TCI client. Unit tested; platform independent except for the TCI client, which is for Apple platforms. |
 | `JS8Call/` | The SwiftUI app (iOS 17+, macOS 14+): audio I/O, PTT, rig control, UI. |
 | `JS8Call.xcodeproj` | Xcode project (single multiplatform target "JS8 Firefly"). |
 | `tools/refharness/` | C++ harness built from the original JS8Call sources, used to cross-check the Swift port. |
+| `tools/tcibench/` | Runs Link705's TCI server code locally with a fake radio, to test the TCI client. |
 | `Branding/` | Name and icon explorations. |
 
 ## Building
@@ -68,6 +73,25 @@ cmake -S tools/refharness -B tools/refharness/build && cmake --build tools/refha
 
 (The harness needs Qt 5 Core, Boost and FFTW, e.g. from Homebrew.)
 
+Some TCI tests need a server: they run against the server code of
+[Link705](https://github.com/AC8L/Link705) with a fake radio, and are skipped
+unless `TCI_BENCH_PORT` names a running bench. Start the bench in one terminal,
+with a checkout of Link705:
+
+```bash
+python3 tools/tcibench/bench.py --link705 <path-to-Link705>
+```
+
+and run the tests in another:
+
+```bash
+cd JS8Core && TCI_BENCH_PORT=40101 swift test -c release
+```
+
+One more test, of the server's key-down limit, needs a second bench started with
+`--port 40111 --max-tx 2` and named by `TCI_BENCH_SHORT_PORT`. See
+[tools/tcibench](tools/tcibench/README.md) for the bench's options.
+
 ## Hardware notes
 
 - **Digirig Lite**: plug into the iPhone's USB-C port; choose *Digirig Lite –
@@ -80,6 +104,11 @@ cmake -S tools/refharness -B tools/refharness/build && cmake --build tools/refha
   USB port avoids relying on the tone.
 - **FTDX3000**: audio through a Digirig on the rear DATA jack; CAT over its USB
   port (Mac) or a BLE/network bridge (iPhone).
+- **TCI**: choose *TCI (network radio)* under Settings › Rig Control, then a
+  radio found on the network, or type its address and port. The address may be
+  typed with its port (`192.168.1.5:40001`). No audio interface or PTT setting
+  is needed. The TX audio level sets the radio's power, so start with it low.
+  TCI has no password: use it on a network you trust.
 
 ## License
 

@@ -23,7 +23,7 @@ Transmitting (CQ, HB and the message box) needs a licensed operator and a radio 
 PERMISSIONS
 - Microphone: receive audio from the radio interface for decoding. Audio is processed on device and never recorded or uploaded.
 - Bluetooth: optional, connects to a Bluetooth LE serial (CAT) adapter that tunes the radio.
-- Local network: optional, controls the radio through a rigctld or flrig server on the user's own network.
+- Local network: optional, controls the radio through a rigctld or flrig server, or works a TCI radio (control and audio), on the user's own network. The app looks for TCI radios by Bonjour (_tci._tcp).
 - Notifications: local alerts when a message is addressed to the user.
 - Location (when in use): optional, sets the operator's Maidenhead grid square from the device location, once on a button tap or continuously if the user turns that on. The location never leaves the device; only the grid square the user chooses to transmit goes out over the air.
 

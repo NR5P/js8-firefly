@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import JS8TCI
 
 /// How the app talks to the radio for frequency and PTT.
 enum RigConnection: String, Codable, CaseIterable, Identifiable {
@@ -9,6 +10,7 @@ enum RigConnection: String, Codable, CaseIterable, Identifiable {
     case tcpSerial   // raw serial-over-TCP bridge (ser2net, WiFi CAT dongles) (CAT)
     case rigctld     // Hamlib rigctld
     case flrig       // flrig XML-RPC
+    case tci         // TCI: frequency, keying and audio over one WebSocket
 
     var id: String { rawValue }
 
@@ -20,6 +22,7 @@ enum RigConnection: String, Codable, CaseIterable, Identifiable {
         case .tcpSerial: return "Serial-over-network bridge"
         case .rigctld: return "Hamlib rigctld (network)"
         case .flrig: return "flrig (network)"
+        case .tci: return "TCI (network radio)"
         }
     }
 
@@ -139,6 +142,19 @@ struct RigSettings: Codable, Equatable {
     var port: UInt16 = 4532
     var setDataModeOnConnect = true
     var pollSeconds: Double = 1.5
+    /// Typed address of a TCI server; nil means empty. Optional so older saved settings still decode.
+    var tciHost: String?
+    /// Its port; nil means 40001. Optional so older saved settings still decode.
+    var tciPort: UInt16?
+    /// Bonjour name of the chosen TCI radio; nil when none is chosen. Optional so older saved settings still decode.
+    var tciService: String?
+
+    /// The chosen radio, else the typed address, else nil.
+    var tciTarget: TCILink.Target? {
+        if let tciService, !tciService.isEmpty { return .service(tciService) }
+        guard let address = TCIAddress(typed: tciHost ?? "", port: tciPort ?? TCI.defaultPort) else { return nil }
+        return .host(address.host, address.port)
+    }
 
     mutating func apply(_ p: RigPreset) {
         preset = p
@@ -170,7 +186,7 @@ final class RigController: ObservableObject {
     @Published private(set) var pttActive = false
     var onFrequency: ((UInt64) -> Void)?
 
-    private var settings = RigSettings()
+    private(set) var settings = RigSettings()
     private var transport: ByteTransport?
     private var rxBuffer = Data()
     private var pollTimer: Timer?
@@ -178,6 +194,27 @@ final class RigController: ObservableObject {
     private var pendingRigctldReplies: [(String) -> Void] = []
     /// Waiting on the Icom mode read so data mode keeps the rig's current filter.
     private var icomDataModePending = false
+
+    // TCI: see RigController+TCI.swift. Set the clock, the level and `onTCIAudio` before `configure`.
+    var tciLink: TCILink?
+    var tciAttempt = 0
+    var tciRetry: DispatchWorkItem?
+    var tciSuspended = false
+    /// The radio was keyed, and the server has not said since that it is unkeyed.
+    var tciMayBeKeyed = false
+    #if os(macOS)
+    /// Held while a TCI link is wanted.
+    var tciActivity: NSObjectProtocol?
+    #endif
+    var tciClock: @Sendable () -> Double = { Date().timeIntervalSince1970 }
+    var tciLevel: @Sendable () -> Float = { 1 }
+    /// Receive audio. Runs on the link's queue and must not wait for the main thread.
+    var onTCIAudio: (@Sendable (TCILink.Audio) -> Void)?
+    /// A transmission was cut short, or a connected link was lost; says why.
+    var onTCIBreak: ((String) -> Void)?
+    /// The link connected, was lost or was closed. Not called when only `tciCanTransmit` changes,
+    /// as when the server allows or forbids transmitting while connected: ask for that.
+    var onTCIChange: (() -> Void)?
 
     var isConnected: Bool { status == .connected }
     var supportsPTT: Bool { settings.connection != .none }
@@ -197,6 +234,7 @@ final class RigController: ObservableObject {
         if s == settings, status == .connected { return }
         disconnect()
         settings = s
+        if s.connection != .tci { tciMayBeKeyed = false }
         connect()
     }
 
@@ -227,6 +265,9 @@ final class RigController: ObservableObject {
             t = TCPTransport(host: settings.host, port: settings.port)
         case .flrig:
             t = nil
+        case .tci:
+            connectTCI()
+            return
         }
         status = .connecting
         if let t {
@@ -237,7 +278,8 @@ final class RigController: ObservableObject {
         } else {
             // flrig is HTTP; probe it.
             flrigCall("rig.get_vfo", params: []) { [weak self] r in
-                guard let self else { return }
+                // Another connection chosen while the question was open: the answer no longer matters.
+                guard let self, self.settings.connection == .flrig else { return }
                 if r != nil {
                     self.status = .connected
                     self.didConnect()
@@ -255,6 +297,7 @@ final class RigController: ObservableObject {
         transport?.close()
         transport = nil
         status = .disconnected
+        disconnectTCI()
     }
 
     private func transportState(_ st: TransportState) {
@@ -288,6 +331,8 @@ final class RigController: ObservableObject {
             rigctld("F \(hz)") { _ in }
         case .flrig:
             flrigCall("rig.set_vfo", params: ["<double>\(hz)</double>"]) { _ in }
+        case .tci:
+            tciLink?.setFrequency(hz)
         default:
             switch settings.catProtocol {
             case .yaesu:
@@ -302,12 +347,15 @@ final class RigController: ObservableObject {
 
     func setPTT(_ on: Bool) {
         pttActive = on
-        guard status == .connected else { return }
+        // A TCI link judges for itself: `status` follows it a moment later, and unkeying must always reach it.
+        guard status == .connected || settings.connection == .tci else { return }
         switch settings.connection {
         case .rigctld:
             rigctld("T \(on ? 1 : 0)") { _ in }
         case .flrig:
             flrigCall("rig.set_ptt", params: ["<int>\(on ? 1 : 0)</int>"]) { _ in }
+        case .tci:
+            tciKey(on)
         default:
             switch settings.catProtocol {
             case .yaesu: send(on ? "TX1;" : "TX0;")
@@ -326,6 +374,7 @@ final class RigController: ObservableObject {
         // Passband -1 leaves the rig's filter alone; 0 would reset it to Hamlib's default.
         case .rigctld: rigctld("M PKTUSB -1") { _ in }
         case .flrig: break
+        case .tci: break   // the link sets it as it connects
         default:
             switch settings.catProtocol {
             case .yaesu: send("MD0C;")
@@ -353,6 +402,8 @@ final class RigController: ObservableObject {
                     self?.gotFrequency(hz)
                 }
             }
+        case .tci:
+            break   // the server reports changes by itself
         default:
             switch settings.catProtocol {
             case .yaesu, .kenwood: send("FA;")
@@ -370,6 +421,12 @@ final class RigController: ObservableObject {
             onFrequency?(hz)
         }
     }
+
+    // MARK: Hooks for RigController+TCI.swift, which cannot set this file's private state
+
+    func tciApply(_ status: Status) { self.status = status }
+    func tciReport(frequency hz: UInt64) { gotFrequency(hz) }
+    func tciReport(ptt on: Bool) { pttActive = on }
 
     // MARK: Transport I/O
 
@@ -406,6 +463,8 @@ final class RigController: ObservableObject {
                 rxBuffer.removeSubrange(rxBuffer.startIndex...nl)
                 if !pendingRigctldReplies.isEmpty { pendingRigctldReplies.removeFirst()(line) }
             }
+        case .tci:
+            break   // never reached: TCI has no byte transport
         default:
             switch settings.catProtocol {
             case .yaesu, .kenwood:

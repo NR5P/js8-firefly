@@ -127,11 +127,15 @@ final class AudioIO: @unchecked Sendable {
     /// The engines stay stopped until `restart()`.
     var onConfigurationChange: (() -> Void)?
     private var observingConfiguration = false
+    /// True while receive audio comes from outside (TCI): the engines are not started and never count as stalled.
+    var externalInput = false
+    /// The stream `writeExternal` is in the middle of. Used on `processingQueue` only.
+    private var externalStream: ExternalStream?
 
     /// True when the input engine should be delivering audio but no samples have
     /// arrived for a few seconds, or either engine has stopped on its own.
     var isStalled: Bool {
-        guard wantsAudio else { return false }
+        guard wantsAudio, !externalInput else { return false }
         if !inputRunning || !inputEngine.isRunning || (outputRunning && !outputEngine.isRunning) { return true }
         let latest = ring.latestIndex
         return latest < 0 || AppClock.nowSeconds() * Double(RxRingBuffer.rate) - Double(latest) > 3 * Double(RxRingBuffer.rate)
@@ -235,6 +239,7 @@ final class AudioIO: @unchecked Sendable {
     // MARK: Start / stop
 
     func start() {
+        guard !externalInput else { return }
         if Self.hasRecordPermission { wantsAudio = true }
         observeConfigurationChanges()
         applyInputGain()
@@ -254,6 +259,8 @@ final class AudioIO: @unchecked Sendable {
     }
 
     func stop() {
+        // Nothing to stop, and asking a fresh engine for its input node may ask for the microphone.
+        if externalInput, !inputRunning, !outputRunning { return }
         inputEngine.inputNode.removeTap(onBus: 0)
         inputEngine.stop()
         outputEngine.stop()
@@ -263,6 +270,7 @@ final class AudioIO: @unchecked Sendable {
 
     func restart() {
         stop()
+        guard !externalInput else { return }
         // In the background iOS may refuse to activate the session; leave the engines
         // stopped and let the watchdog retry rather than tapping a dead input.
         guard configureSession() else {
@@ -382,6 +390,96 @@ final class AudioIO: @unchecked Sendable {
             }
             self.onInputLevel?(level, peak)
         }
+    }
+
+    // MARK: Receive audio from outside
+
+    private struct ExternalStream {
+        let rate: Double
+        let converter: AVAudioConverter?   // nil at the ring's own rate
+        /// UTC seconds where the next block starts if it follows on.
+        var end: Double
+        /// Seconds of audio the converter has taken in and not given out yet.
+        var heldBack = 0.0
+    }
+
+    /// Receive audio from outside: mono, -1...1, at `rate`, its first sample captured at `time` (UTC seconds).
+    func writeExternal(_ samples: [Float], rate: Double, time: Double) {
+        processingQueue.async { [weak self] in
+            guard let self, self.externalInput, !samples.isEmpty else { return }
+            if let stream = self.externalStream, stream.rate == rate, abs(time - stream.end) < 0.001 {
+                // Follows on: the converter carries over.
+            } else {
+                guard let stream = Self.externalStream(rate: rate, time: time) else { return }
+                self.externalStream = stream
+                // The ring joins audio less than 600 samples off onto what it has, which would keep a
+                // small jump as a timing error. Its place moved far off, it takes the next write's time.
+                self.ring.write(UnsafeBufferPointer(start: nil, count: 0), time: time + 1)
+            }
+            // The converter adds no delay but keeps the newest samples until the next block, so what
+            // comes out starts that much before `time`.
+            let start = time - (self.externalStream?.heldBack ?? 0)
+            let converted = self.convertExternal(samples)
+            self.externalStream?.end = time + Double(samples.count) / rate
+            guard !converted.isEmpty else { return }
+
+            var sumsq: Float = 0
+            var peak: Float = 0
+            for v in samples {
+                sumsq += v * v
+                peak = max(peak, abs(v))
+            }
+            let level = 10 * log10f(max(sumsq / Float(samples.count), 1e-12))
+            self.inputLevel = level
+            // Scale to 16-bit sample units, as `handleInput` does.
+            let scaled = converted.map { $0 * 32767 }
+            scaled.withUnsafeBufferPointer { bp in
+                self.ring.write(bp, time: start)
+                self.spectrum.process(bp)
+            }
+            self.onInputLevel?(level, peak)
+        }
+    }
+
+    /// A stream that starts at `time`, or nil when `rate` cannot be converted.
+    private static func externalStream(rate: Double, time: Double) -> ExternalStream? {
+        let ringRate = Double(RxRingBuffer.rate)
+        if rate == ringRate { return ExternalStream(rate: rate, converter: nil, end: time) }
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false),
+              let rxFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: ringRate, channels: 1, interleaved: false),
+              let converter = AVAudioConverter(from: format, to: rxFormat) else { return nil }
+        converter.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+        return ExternalStream(rate: rate, converter: converter, end: time)
+    }
+
+    /// What `externalStream` gives out at the ring's rate for the next block; may be empty.
+    private func convertExternal(_ samples: [Float]) -> [Float] {
+        guard let stream = externalStream, let converter = stream.converter else { return samples }
+        let ringRate = Double(RxRingBuffer.rate)
+        let taken = stream.heldBack + Double(samples.count) / stream.rate
+        guard let block = AVAudioPCMBuffer(pcmFormat: converter.inputFormat, frameCapacity: AVAudioFrameCount(samples.count)),
+              let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: AVAudioFrameCount(taken * ringRate + 64)),
+              let src = block.floatChannelData?[0], let dst = out.floatChannelData?[0] else { return [] }
+        block.frameLength = AVAudioFrameCount(samples.count)
+        for i in samples.indices { src[i] = samples[i] }
+        var consumed = false
+        var err: NSError?
+        let status = converter.convert(to: out, error: &err) { _, status in
+            if consumed {
+                status.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            status.pointee = .haveData
+            return block
+        }
+        guard status != .error else {
+            externalStream = nil   // the next block starts anew
+            return []
+        }
+        let n = Int(out.frameLength)
+        externalStream?.heldBack = taken - Double(n) / ringRate
+        return Array(UnsafeBufferPointer(start: dst, count: n))
     }
 
     private func startOutput() {

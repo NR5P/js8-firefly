@@ -237,6 +237,14 @@ struct BannerView: View {
                 bannerLabel(e, icon: "exclamationmark.triangle.fill", color: Theme.tx)
                     .onTapGesture { model.dismissError() }
             }
+            if let e = model.tciLinkError {
+                bannerLabel(e, icon: "exclamationmark.triangle.fill", color: Theme.tx)
+                    .onTapGesture { model.dismissTCILinkError() }
+            }
+            if let n = model.tciLoopsNotice {
+                bannerLabel(n, icon: "info.circle.fill", color: Theme.accent)
+                    .onTapGesture { model.dismissTCILoopsNotice() }
+            }
             if let b = model.banner {
                 bannerLabel(b, icon: "info.circle.fill", color: Theme.accent)
                     .task {
@@ -248,6 +256,8 @@ struct BannerView: View {
         .padding(.top, 50)
         .animation(.spring, value: model.banner)
         .animation(.spring, value: model.lastError)
+        .animation(.spring, value: model.tciLinkError)
+        .animation(.spring, value: model.tciLoopsNotice)
     }
 
     private func bannerLabel(_ text: String, icon: String, color: Color) -> some View {

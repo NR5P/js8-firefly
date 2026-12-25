@@ -11,7 +11,11 @@ struct SettingsView: View {
         Form {
             StationSection(settings: $model.settings)
             WatchSection(settings: $model.settings)
-            AudioSection(settings: $model.settings)
+            if model.settings.rig.connection == .tci {
+                TCIAudioSection(settings: $model.settings)
+            } else {
+                AudioSection(settings: $model.settings)
+            }
             RigSection(settings: $model.settings)
             JS8Section(settings: $model.settings)
             ClockSection()
@@ -414,6 +418,8 @@ private struct RigSection: View {
                         .multilineTextAlignment(.trailing).font(Theme.mono(14))
                 }
                 Text(networkHelp).font(.caption).foregroundStyle(Theme.dim)
+            case .tci:
+                TCIRigFields(settings: $settings)
             case .none:
                 Text("Without rig control, pick the band in the header and set the radio's dial to match (USB or DATA-U).")
                     .font(.caption).foregroundStyle(Theme.dim)

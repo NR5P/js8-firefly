@@ -8,11 +8,13 @@
 
 /* Begin PBXBuildFile section */
 		A10000000000000000000101 /* JS8Core in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000301 /* JS8Core */; };
+		A10000000000000000000102 /* JS8TCI in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000303 /* JS8TCI */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		A10000000000000000000201 /* JS8 Firefly.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "JS8 Firefly.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000202 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A10000000000000000000204 /* Info-macOS.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-macOS.plist"; sourceTree = "<group>"; };
 		A10000000000000000000203 /* JS8Call-macOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "JS8Call-macOS.entitlements"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -30,6 +32,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000101 /* JS8Core in Frameworks */,
+				A10000000000000000000102 /* JS8TCI in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -49,6 +52,7 @@
 			isa = PBXGroup;
 			children = (
 				A10000000000000000000202 /* Info.plist */,
+				A10000000000000000000204 /* Info-macOS.plist */,
 				A10000000000000000000203 /* JS8Call-macOS.entitlements */,
 			);
 			path = Config;
@@ -83,6 +87,7 @@
 			name = JS8Call;
 			packageProductDependencies = (
 				A10000000000000000000301 /* JS8Core */,
+				A10000000000000000000303 /* JS8TCI */,
 			);
 			productName = JS8Call;
 			productReference = A10000000000000000000201 /* JS8 Firefly.app */;
@@ -199,10 +204,11 @@
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				"INFOPLIST_FILE[sdk=iphoneos*]" = Config/Info.plist;
 				"INFOPLIST_FILE[sdk=iphonesimulator*]" = Config/Info.plist;
+				"INFOPLIST_FILE[sdk=macosx*]" = "Config/Info-macOS.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "JS8 Firefly";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Bluetooth is used to talk to a Bluetooth LE CAT adapter on your radio.";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "The local network is used to control your radio through rigctld, flrig or a network CAT bridge.";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "The local network is used to find and control your radio: TCI radios, rigctld, flrig or a network CAT bridge.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Your location is used only to work out your Maidenhead grid square. It never leaves the device except as the grid you transmit.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Audio input from your radio interface (e.g. Digirig) is decoded to receive JS8 signals.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -242,10 +248,11 @@
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				"INFOPLIST_FILE[sdk=iphoneos*]" = Config/Info.plist;
 				"INFOPLIST_FILE[sdk=iphonesimulator*]" = Config/Info.plist;
+				"INFOPLIST_FILE[sdk=macosx*]" = "Config/Info-macOS.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "JS8 Firefly";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Bluetooth is used to talk to a Bluetooth LE CAT adapter on your radio.";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "The local network is used to control your radio through rigctld, flrig or a network CAT bridge.";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "The local network is used to find and control your radio: TCI radios, rigctld, flrig or a network CAT bridge.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Your location is used only to work out your Maidenhead grid square. It never leaves the device except as the grid you transmit.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Audio input from your radio interface (e.g. Digirig) is decoded to receive JS8 signals.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -303,6 +310,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = A10000000000000000000302 /* XCLocalSwiftPackageReference "JS8Core" */;
 			productName = JS8Core;
+		};
+		A10000000000000000000303 /* JS8TCI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000302 /* XCLocalSwiftPackageReference "JS8Core" */;
+			productName = JS8TCI;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

@@ -7,6 +7,10 @@
 		<string>audio</string>
 		<string>bluetooth-central</string>
 	</array>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_tci._tcp</string>
+	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 </dict>

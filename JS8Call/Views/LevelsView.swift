@@ -12,22 +12,22 @@ struct LevelsSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    LiveRxMeter(transmitting: model.isTransmitting)
-                    Picker("Input channel", selection: $model.settings.inputChannel) {
-                        Text("Left").tag(0)
-                        Text("Right").tag(1)
-                        Text("Mix").tag(-1)
-                    }
-                    if let gain = model.inputGain {
-                        LevelSlider(title: "RX gain",
-                                    value: Binding(get: { gain }, set: { model.settings.inputGain = $0 }))
+                    LiveRxMeter(transmitting: model.isTransmitting, overTCI: model.settings.rig.connection == .tci)
+                    if model.settings.rig.connection != .tci {
+                        Picker("Input channel", selection: $model.settings.inputChannel) {
+                            Text("Left").tag(0)
+                            Text("Right").tag(1)
+                            Text("Mix").tag(-1)
+                        }
+                        if let gain = model.inputGain {
+                            LevelSlider(title: "RX gain",
+                                        value: Binding(get: { gain }, set: { model.settings.inputGain = $0 }))
+                        }
                     }
                 } header: {
                     Label("Receive", systemImage: "arrow.down.circle")
                 } footer: {
-                    Text(model.inputGain == nil
-                         ? "On a quiet part of the band, aim for about 30 dB. This interface has no adjustable input gain, so set it with the radio's audio-out level (often a USB / DATA audio menu item)."
-                         : "On a quiet part of the band, aim for about 30 dB. If RX gain runs out, adjust the radio's audio-out level too.")
+                    Text(receiveHint)
                 }
 
                 Section {
@@ -50,9 +50,11 @@ struct LevelsSheet: View {
                         Text("TX is off — turn it on to tune.").font(.caption).foregroundStyle(Theme.warn)
                     }
                     #if os(iOS)
-                    TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-                        LabeledContent("iPhone volume",
-                                       value: "\(Int((AVAudioSession.sharedInstance().outputVolume * 100).rounded()))%")
+                    if model.settings.rig.connection != .tci {
+                        TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                            LabeledContent("iPhone volume",
+                                           value: "\(Int((AVAudioSession.sharedInstance().outputVolume * 100).rounded()))%")
+                        }
                     }
                     #endif
                 } header: {
@@ -75,12 +77,22 @@ struct LevelsSheet: View {
         .onDisappear { model.stopTune() }
     }
 
+    private var receiveHint: String {
+        if model.settings.rig.connection == .tci {
+            return "Receive audio comes over TCI. Set its level at the radio or at the TCI server."
+        }
+        return model.inputGain == nil
+            ? "On a quiet part of the band, aim for about 30 dB. This interface has no adjustable input gain, so set it with the radio's audio-out level (often a USB / DATA audio menu item)."
+            : "On a quiet part of the band, aim for about 30 dB. If RX gain runs out, adjust the radio's audio-out level too."
+    }
+
     private var tuneHint: String {
         #if os(iOS)
-        "Press Tune, then raise TX level until the radio's ALC just starts to move, and back off a little. Leave the iPhone volume at a fixed setting (it multiplies TX level). Tune stops when you close this panel."
-        #else
-        "Press Tune, then raise TX level until the radio's ALC just starts to move, and back off a little. Tune stops when you close this panel."
+        if model.settings.rig.connection != .tci {
+            return "Press Tune, then raise TX level until the radio's ALC just starts to move, and back off a little. Leave the iPhone volume at a fixed setting (it multiplies TX level). Tune stops when you close this panel."
+        }
         #endif
+        return "Press Tune, then raise TX level until the radio's ALC just starts to move, and back off a little. Tune stops when you close this panel."
     }
 }
 
@@ -88,12 +100,14 @@ struct LevelsSheet: View {
 private struct LiveRxMeter: View {
     @EnvironmentObject private var live: LiveFeed
     let transmitting: Bool
+    let overTCI: Bool
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.25)) { ctx in
             RxMeter(level: live.inputLevel,
                     clipping: ctx.date.timeIntervalSince(live.lastClip) < 2,
-                    transmitting: transmitting)
+                    transmitting: transmitting,
+                    overTCI: overTCI)
         }
     }
 }
@@ -158,6 +172,7 @@ struct RxMeter: View {
     let level: Float          // dBFS
     let clipping: Bool
     let transmitting: Bool
+    let overTCI: Bool
 
     static let scale: ClosedRange<Float> = 0...90
     static let target: ClosedRange<Float> = 25...45
@@ -219,7 +234,7 @@ struct RxMeter: View {
         if transmitting { return ("Transmitting", Theme.dim) }
         if clipping { return ("Clipping — turn down", Theme.tx) }
         switch db {
-        case ..<5: return ("No audio — check cable / channel", Theme.tx)
+        case ..<5: return (overTCI ? "No audio from the TCI radio" : "No audio — check cable / channel", Theme.tx)
         case ..<15: return ("Too low", Theme.tx)
         case ..<Self.target.lowerBound: return ("A little low", Theme.warn)
         case ...Self.target.upperBound: return ("Good", Theme.rx)

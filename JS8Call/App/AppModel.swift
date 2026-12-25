@@ -2,10 +2,13 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 import JS8Core
+import JS8TCI
 import Combine
 import UserNotifications
 #if os(iOS)
 import UIKit
+#else
+import AppKit
 #endif
 
 /// Marker drawn on the waterfall for each decode.
@@ -68,6 +71,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var lastError: String?
     /// The error on screen came from the audio engine, so it clears once input runs again.
     private var lastErrorIsAudio = false
+    private static let microphoneMessage = "Microphone access is needed to receive. Enable it in Settings."
+    /// That the TCI link is down or being tried again. Clears by itself once it is connected.
+    @Published private(set) var tciLinkError: String?
+    /// That a break of the TCI link switched the loops off. Stays until dismissed.
+    @Published private(set) var tciLoopsNotice: String?
+    /// The TCI messages about a transmission; every other one says how the link is.
+    private static let tciTransmitMessages = [TCIMessage.cannotTransmit, TCIMessage.stoppedTransmission, TCIMessage.noTransmitAudio,
+                                              TCIMessage.cutShort]
     @Published private(set) var routeDescription = ""
     @Published private(set) var usbConnected = false
     @Published private(set) var audioRunning = false
@@ -112,6 +123,9 @@ final class AppModel: ObservableObject {
         #endif
     }
 
+    /// The radio is worked over TCI, which carries the audio too. Demo stations work no radio.
+    private var usesTCI: Bool { settings.rig.connection == .tci && !isDemo }
+
     init() {
         var s = AppSettings.load()
         // Every launch starts on Normal, the speed most stations are listening on.
@@ -140,6 +154,16 @@ final class AppModel: ObservableObject {
         rig.onFrequency = { [weak self] hz in
             guard let self else { return }
             if self.settings.dialFrequency != hz { self.settings.dialFrequency = hz }
+        }
+        rig.onTCIBreak = { [weak self] in self?.tciBreak($0) }
+        rig.onTCIChange = { [weak self] in
+            guard let self else { return }
+            self.applyTCIGate()
+            if self.rig.isConnected { self.tciLinkError = nil }
+            // Closed by hand (Reconnect, another radio) with something under way: that is a break too. So
+            // it is with a loop on, which would key by itself whenever a connection comes up again.
+            if !self.rig.isConnected,
+               self.isTuning || self.station.isMessageQueuedForTransmit || self.usesTCI && self.isLooping { self.tciBreak(nil) }
         }
         waterfall.rangeDB = s.waterfallRangeDB
         waterfall.brightness = s.waterfallBrightness
@@ -188,23 +212,11 @@ final class AppModel: ObservableObject {
         applyMacDevices()
         #endif
 
-        AudioIO.requestRecordPermission { [weak self] granted in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if !granted {
-                    self.lastError = "Microphone access is needed to receive. Enable it in Settings."
-                    self.lastErrorIsAudio = false
-                }
-                self.audio.configureSession()
-                self.audio.start()
-                self.audioRunning = self.audio.inputRunning
-                self.clearAudioErrorIfRecovered()
-                self.routeDescription = self.audio.routeDescription
-                self.usbConnected = self.audio.isUSBInterfaceConnected
-                self.inputGain = self.audio.inputGain
-                self.adaptPTTToInterface()
-            }
-        }
+        // Before `rig.configure`: a TCI link takes these as it is made.
+        rig.tciClock = { AppClock.nowSeconds() }
+        rig.tciLevel = { [audio] in audio.outputLevel }
+        rig.onTCIAudio = { [audio] a in audio.writeExternal(a.samples, rate: a.rate, time: a.time) }
+        applyAudioSource()
 
         #if os(iOS)
         NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
@@ -213,7 +225,9 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable {
                     self.restartAudio()
-                    self.banner = self.audio.isUSBInterfaceConnected ? "USB audio interface connected" : "Audio route changed"
+                    if !self.usesTCI {
+                        self.banner = self.audio.isUSBInterfaceConnected ? "USB audio interface connected" : "Audio route changed"
+                    }
                     self.adaptPTTToInterface()
                 }
                 self.routeDescription = self.audio.routeDescription
@@ -235,6 +249,28 @@ final class AppModel: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self, self.audio.isStalled else { return }
                 self.restartAudio()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.usesTCI else { return }
+                // The unkeying and the closing go out after this returns, so iOS must not freeze the app at once.
+                let sending = UIApplication.shared.beginBackgroundTask()
+                self.tciBreak(nil)
+                self.rig.tciSuspend()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { UIApplication.shared.endBackgroundTask(sending) }
+            }
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.rig.tciResume() }
+        }
+        #endif
+        #if os(macOS)
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                // Unkeys the radio while the connection still exists.
+                guard let self, self.usesTCI else { return }
+                self.tciBreak(nil)
             }
         }
         #endif
@@ -259,6 +295,44 @@ final class AppModel: ObservableObject {
         startTimers()
     }
 
+    /// Receive and transmit through the sound card; asks for the microphone.
+    private func startLocalAudio() {
+        AudioIO.requestRecordPermission { [weak self] granted in
+            DispatchQueue.main.async {
+                // TCI chosen while the question was open: the answer no longer matters.
+                guard let self, !self.usesTCI else { return }
+                if !granted {
+                    self.lastError = Self.microphoneMessage
+                    self.lastErrorIsAudio = false
+                }
+                self.audio.configureSession()
+                self.audio.start()
+                self.audioRunning = self.audio.inputRunning
+                self.clearAudioErrorIfRecovered()
+                self.routeDescription = self.audio.routeDescription
+                self.usbConnected = self.audio.isUSBInterfaceConnected
+                self.inputGain = self.audio.inputGain
+                self.adaptPTTToInterface()
+            }
+        }
+    }
+
+    /// Receive audio comes from the TCI link or from the sound card, never both.
+    private func applyAudioSource() {
+        guard usesTCI else {
+            audio.externalInput = false
+            startLocalAudio()
+            return
+        }
+        audio.externalInput = true
+        audio.stop()
+        audioRunning = rig.isConnected
+        if lastErrorIsAudio || lastError == Self.microphoneMessage {
+            lastError = nil
+            lastErrorIsAudio = false
+        }
+    }
+
     private func startTimers() {
         timers.append(Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.txLoop() }
@@ -280,6 +354,7 @@ final class AppModel: ObservableObject {
     /// QMX/QDX carry TX audio over their own USB sound card and key on that audio
     /// (their Digi VOX setting), so the Digirig keying tone would only corrupt the signal.
     private func adaptPTTToInterface() {
+        guard !usesTCI else { return }
         guard let name = audio.usbInterfaceName?.uppercased(),
               name.contains("QMX") || name.contains("QDX"),
               settings.tx.pttMethod == .digirigTone else { return }
@@ -293,14 +368,28 @@ final class AppModel: ObservableObject {
         waterfall.periodSeconds = Double(settings.submode.period)
         station.offset = settings.offset
         station.dialFrequency = settings.dialFrequency
-        station.txEnabled = settings.txEnabled
         station.heartbeatNetworking = settings.heartbeatNetworking
-        station.txDelay = settings.txDelay
+        applyTCIGate()
+    }
+
+    /// Holds the station's transmit switch off while the TCI link cannot transmit, and hands frames
+    /// over early enough for the radio to be keyed before the payload.
+    private func applyTCIGate() {
+        station.txEnabled = settings.txEnabled && (!usesTCI || rig.tciCanTransmit)
+        station.txDelay = usesTCI ? max(settings.txDelay, TCI.handOverLead) : settings.txDelay
+        guard usesTCI else { return }
+        if audioRunning != rig.isConnected { audioRunning = rig.isConnected }
+        // Without a link no audio comes to move the meters, which would go on showing the last of it.
+        if !rig.isConnected, live.inputLevel != -120 {
+            live.inputLevel = -120
+            live.lastClip = .distantPast
+        }
     }
 
     private func settingsChanged(from old: AppSettings) {
         applyStationSettings()
         AppClock.offset = settings.clockOffset
+        if settings.clockOffset != old.clockOffset { rig.tciClockChanged() }
         audio.inputChannel = settings.inputChannel
         audio.outputLevel = settings.tx.outputLevel
         if settings.inputGain != old.inputGain {
@@ -313,7 +402,22 @@ final class AppModel: ObservableObject {
         #if os(macOS)
         rig.rtsKeysPTT = settings.tx.pttMethod == .serialRTS
         #endif
-        if settings.rig != old.rig { rig.configure(settings.rig) }
+        // Unkey the radio that is being left while it can still be reached.
+        if settings.rig != old.rig, old.rig.connection == .tci || usesTCI,
+           station.isTransmitting || isTuning || catPTTOn {
+            // From one TCI radio to another this is a break of the link, which says so when it stops the loops.
+            if old.rig.connection == .tci, usesTCI { tciBreak(nil) } else { halt() }
+        }
+        // Before `start()`, and with demo stations on the air, there is no audio to move.
+        if started, !isDemo, (old.rig.connection == .tci) != usesTCI { applyAudioSource() }
+        if settings.rig != old.rig {
+            rig.configure(settings.rig)
+            applyTCIGate()
+            // Last, as closing the link can itself be a break.
+            if old.rig.connection == .tci, !usesTCI { clearTCIMessages() }
+            // Nothing is tried again without a radio or an address.
+            if usesTCI, settings.rig.tciTarget == nil { tciLinkError = nil }
+        }
         if settings.autoGrid != old.autoGrid, started {
             if settings.autoGrid { locator.startTracking() } else { locator.stopTracking() }
         }
@@ -393,26 +497,60 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func send(_ text: String) -> Bool {
+        applyTCIGate()
         let ok = station.send(text.uppercased())
         if !ok && settings.station.callsign.isEmpty {
             lastError = "Set your callsign in Settings first."
             lastErrorIsAudio = false
         }
+        if !ok && usesTCI && !rig.tciCanTransmit { showTCIRefusal() }
         refresh(force: true)
         return ok
     }
 
+    private func showTCIRefusal() {
+        showTCIMessage(rig.isConnected ? TCIMessage.cannotTransmit : TCIMessage.notConnected)
+    }
+
+    /// How the link is goes beside `lastError`, so that it can clear by itself without taking a
+    /// message about a transmission with it.
+    private func showTCIMessage(_ message: String) {
+        if Self.tciTransmitMessages.contains(message) {
+            lastError = message
+            lastErrorIsAudio = false
+        } else {
+            tciLinkError = message
+        }
+    }
+
+    private func clearTCIMessages() {
+        tciLinkError = nil
+        tciLoopsNotice = nil
+        if let lastError, Self.tciTransmitMessages.contains(lastError) { self.lastError = nil }
+    }
+
+    /// True, having said why, when TCI is in use and cannot transmit now.
+    private func refusedByTCI() -> Bool {
+        applyTCIGate()
+        guard usesTCI, !rig.tciCanTransmit else { return false }
+        showTCIRefusal()
+        return true
+    }
+
     func sendCQ() {
+        if refusedByTCI() { return }
         station.sendCQ()
         refresh(force: true)
     }
 
     func toggleHeartbeat() {
+        if !station.heartbeatLoopActive, refusedByTCI() { return }
         station.setHeartbeatLoop(!station.heartbeatLoopActive)
         refresh(force: true)
     }
 
     func toggleCQLoop() {
+        if !station.cqLoopActive, refusedByTCI() { return }
         station.setCQLoop(!station.cqLoopActive)
         refresh(force: true)
     }
@@ -421,16 +559,48 @@ final class AppModel: ObservableObject {
         station.haltTransmit()
         audio.stopTransmit()
         stopTune()
-        if catPTTOn { keyPTT(false) }
+        if catPTTOn || keysOverTCI { keyPTT(false) }
+        rig.tciPrepare(nil)
         if station.isTransmitting { station.transmissionFinished() }
         refresh(force: true)
     }
 
+    private var isLooping: Bool { station.heartbeatLoopActive || station.cqLoopActive }
+
+    /// The TCI link cut a transmission short or was lost, its server forbade the rest of a message,
+    /// or it is about to be closed (`reason` nil).
+    /// Nothing queued before that is sent after it. Losing the link while keyed calls this twice, with
+    /// the same reason; the second call finds nothing queued and the loops off, and leaves both notices alone.
+    private func tciBreak(_ reason: String?) {
+        let wasLooping = isLooping
+        let hadMessage = station.isMessageQueuedForTransmit || !station.txMessageQueue.isEmpty
+        halt()
+        if let reason { showTCIMessage(reason) }
+        // The chat shows the message as sent. A reason about the transmission says already that it was not.
+        if hadMessage, usesTCI, !Self.tciTransmitMessages.contains(reason ?? "") { showTCIMessage(TCIMessage.cutShort) }
+        if wasLooping { tciLoopsNotice = TCIMessage.loopsStopped }
+    }
+
     func startTune() {
         guard settings.txEnabled else { return }
+        if refusedByTCI() { return }
         isTuning = true
-        audio.tune(frequency: Double(settings.offset), settings: settings.tx)
+        if usesTCI {
+            rig.tciPrepare(tciTuneFeed())
+        } else {
+            audio.tune(frequency: Double(settings.offset), settings: settings.tx)
+        }
         keyPTT(true)
+    }
+
+    /// The tone of `AudioIO.tune`, at the link's rate.
+    private func tciTuneFeed() -> TCITxFeed {
+        let rate = rig.tciStreamRate
+        let n = Int(rate)
+        // Integer number of cycles so the loop is seamless.
+        let cycles = Double(settings.offset)
+        let tone = (0..<n).map { Float(sin(2 * Double.pi * cycles * Double($0) / Double(n))) }
+        return TCITxFeed(payload: tone, payloadStart: AppClock.nowSeconds() + TCI.keyLeadFloor, rate: rate, tail: 0, loops: true)
     }
 
     func stopTune() {
@@ -438,9 +608,11 @@ final class AppModel: ObservableObject {
         isTuning = false
         audio.stopTransmit()
         keyPTT(false)
+        rig.tciPrepare(nil)
     }
 
     func approve(_ r: PendingReply) {
+        if refusedByTCI() { return }
         station.approvePendingReply(r.id)
         refresh(force: true)
     }
@@ -471,8 +643,14 @@ final class AppModel: ObservableObject {
 
     func preview(_ text: String) -> [DecodedText] { station.preview(text.uppercased()) }
 
+    /// The radio in use is keyed over TCI. While the connection is being changed this is still the
+    /// old one, which is the one to unkey. The link must get every unkeying, whether or not the app
+    /// counts itself keyed.
+    private var keysOverTCI: Bool { rig.connection == .tci }
+
     private func keyPTT(_ on: Bool) {
         catPTTOn = on
+        if keysOverTCI { return rig.setPTT(on) }
         switch settings.tx.pttMethod {
         case .cat: rig.setPTT(on)
         case .serialRTS: rig.setRTS(on)
@@ -483,21 +661,36 @@ final class AppModel: ObservableObject {
 
     private func txLoop() {
         let now = AppClock.now()
+        // The link does not say when only the server's permission to transmit changes.
+        applyTCIGate()
+        // Permission was withdrawn with frames still to send. They must not go out by themselves when
+        // it returns. The break empties the queue, so this comes once.
+        if usesTCI, rig.isConnected, !rig.tciCanTransmit, !station.isTransmitting, station.isMessageQueuedForTransmit {
+            tciBreak(TCIMessage.cannotTransmit)
+        }
         if !isTuning, let req = station.pollTransmit(now: now) {
-            if !isDemo { audio.transmit(req, settings: settings.tx) }
+            if usesTCI {
+                rig.tciPrepare(tciFeed(for: req))
+            } else if !isDemo {
+                audio.transmit(req, settings: settings.tx)
+            }
             txText = req.displayText
             refresh(force: true)
         }
         if let tx = station.currentTx {
             let payloadStart = tx.periodStart.timeIntervalSince1970 + Double(tx.submode.startDelayMS) / 1000
             let t = now.timeIntervalSince1970
-            if !catPTTOn && t >= payloadStart - settings.tx.leadTime {
+            let lead = usesTCI ? max(settings.tx.leadTime, TCI.keyLeadFloor) : settings.tx.leadTime
+            if !catPTTOn && t >= payloadStart - lead {
                 keyPTT(true)
             }
             let end = payloadStart + tx.submode.dataDuration + settings.tx.tailTime
-            if !audio.isPlaying && t >= payloadStart || t > end + 1.0 {
-                if catPTTOn { keyPTT(false) }
+            let isPlaying = usesTCI ? rig.tciIsFeeding(now: t) : audio.isPlaying
+            // The time limit also ends a TCI transmission whose server stops taking audio.
+            if !isPlaying && t >= payloadStart || t > end + 1.0 {
+                if catPTTOn || keysOverTCI { keyPTT(false) }
                 audio.stopTransmit()
+                rig.tciPrepare(nil)
                 station.transmissionFinished()
                 txText = ""
                 refresh(force: true)
@@ -505,6 +698,16 @@ final class AppModel: ObservableObject {
         }
         let tx = station.isTransmitting || isTuning
         if tx != isTransmitting { isTransmitting = tx }
+    }
+
+    /// What `AudioIO.transmit` schedules, for the TCI link: no keying tone, and at the link's rate.
+    private func tciFeed(for req: TxRequest) -> TCITxFeed {
+        let rate = rig.tciStreamRate
+        let payload = JS8Modulator.synthesize(tones: req.tones, frequency: Double(req.offset), submode: req.submode,
+                                              sampleRate: rate, amplitude: 1)
+        return TCITxFeed(payload: payload,
+                         payloadStart: req.periodStart.timeIntervalSince1970 + Double(req.submode.startDelayMS) / 1000,
+                         rate: rate, tail: settings.tx.tailTime)
     }
 
     // MARK: Receive
@@ -575,6 +778,7 @@ final class AppModel: ObservableObject {
 
     /// Restart both audio engines and refresh what the UI shows about the route.
     private func restartAudio() {
+        guard !usesTCI else { return }
         lastAudioRestart = Date()
         audio.restart()
         audioRunning = audio.inputRunning
@@ -622,6 +826,8 @@ final class AppModel: ObservableObject {
     }
 
     func dismissError() { lastError = nil }
+    func dismissTCILinkError() { tciLinkError = nil }
+    func dismissTCILoopsNotice() { tciLoopsNotice = nil }
 
     /// Drops an audio error from the banner once input is running again.
     private func clearAudioErrorIfRecovered() {
